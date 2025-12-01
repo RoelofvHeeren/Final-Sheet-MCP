@@ -1,34 +1,41 @@
 #!/usr/bin/env node
 
 import { authenticate } from "@google-cloud/local-auth";
-import { OAuth2Client } from "google-auth-library"
+import { OAuth2Client } from "google-auth-library";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import {
     CallToolRequestSchema,
     ListToolsRequestSchema,
     ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import fs from "fs";
+import http from "http";
 import { google } from "googleapis";
 import path from "path";
 import { fileURLToPath } from "url";
 
 const sheets = google.sheets("v4");
 
-const server = new Server(
-    {
-        name: "google-sheets-mcp",
-        version: "0.0.1",
-    },
-    {
-        capabilities: {
-            resources: {},
-            tools: {},
+function createServerInstance() {
+    const server = new Server(
+        {
+            name: "google-sheets-mcp",
+            version: "0.0.1",
         },
-    }
-);
+        {
+            capabilities: {
+                resources: {},
+                tools: {},
+            },
+        }
+    );
+    registerHandlers(server);
+    return server;
+}
 
+function registerHandlers(server: Server) {
 server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const fileId = request.params.uri.replace("gsheets:///", "");
 
@@ -958,6 +965,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 });
 
+}
+
 const credentialsPath =
     process.env.GSHEETS_CREDENTIALS_PATH ||
     path.join(
@@ -965,11 +974,31 @@ const credentialsPath =
         ".gsheets-server-credentials.json"
     );
 
+function decodeJsonEnv(value: string): string {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{")) {
+        return trimmed;
+    }
+    return Buffer.from(trimmed, "base64").toString("utf-8");
+}
+
+function writeEnvJsonToFile(envVar: string, targetPath: string): boolean {
+    const raw = process.env[envVar];
+    if (!raw) {
+        return false;
+    }
+    const decoded = decodeJsonEnv(raw);
+    fs.writeFileSync(targetPath, decoded);
+    return true;
+}
+
 async function authenticateAndSaveCredentials() {
     const gcpKeysPath = path.join(
         path.dirname(fileURLToPath(import.meta.url)),
         "gcp-oauth.keys.json"
-    )
+    );
+    // Allow shipping credentials via env to avoid baking secrets into the image.
+    writeEnvJsonToFile("GSHEETS_OAUTH_JSON", gcpKeysPath);
 
     if (!fs.existsSync(gcpKeysPath)) {
         console.error(
@@ -995,9 +1024,84 @@ async function authenticateAndSaveCredentials() {
     return auth;
 }
 
+async function startSseServer() {
+    const sessions = new Map<string, { transport: SSEServerTransport; server: Server }>();
+    const port = Number(process.env.PORT || 3000);
+    const host = process.env.HOST || "0.0.0.0";
+
+    const httpServer = http.createServer(async (req, res) => {
+        const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+        if (req.method === "GET" && url.pathname === "/sse") {
+            const transport = new SSEServerTransport("/messages", res);
+            const server = createServerInstance();
+            sessions.set(transport.sessionId, { transport, server });
+            transport.onclose = () => {
+                sessions.delete(transport.sessionId);
+            };
+            try {
+                await server.connect(transport);
+            } catch (error: any) {
+                console.error("Failed to establish SSE transport", error?.message || error);
+                if (!res.headersSent) {
+                    res.writeHead(500).end("Failed to start SSE transport");
+                }
+                sessions.delete(transport.sessionId);
+            }
+            return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/messages") {
+            const sessionId = url.searchParams.get("sessionId");
+            if (!sessionId || !sessions.has(sessionId)) {
+                res.writeHead(404).end("Unknown session");
+                return;
+            }
+            const session = sessions.get(sessionId)!;
+            await session.transport.handlePostMessage(req, res);
+            return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/health") {
+            res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ status: "ok" }));
+            return;
+        }
+
+        res.writeHead(404).end("Not found");
+    });
+
+    await new Promise<void>((resolve) => {
+        httpServer.listen(port, host, () => {
+            console.error(`MCP SSE server listening on http://${host}:${port}`);
+            console.error("Connect your client to /sse; POSTs will go to /messages (announced via SSE endpoint event).");
+            resolve();
+        });
+    });
+}
+
 async function loadCredentialsAndRunServer() {
     let auth: OAuth2Client | undefined;
-    
+
+    // If credentials are provided via env, prefer them (this avoids the interactive flow on hosted environments).
+    const envCredentials = process.env.GSHEETS_CREDENTIALS_JSON;
+    if (envCredentials) {
+        try {
+            const decoded = decodeJsonEnv(envCredentials);
+            const parsed = JSON.parse(decoded);
+            auth = new google.auth.OAuth2();
+            auth.setCredentials(parsed);
+            google.options({ auth });
+            console.error("Loaded Google credentials from GSHEETS_CREDENTIALS_JSON.");
+            await startServerWithConfiguredTransport();
+            return;
+        } catch (error: any) {
+            console.error(
+                "Failed to load GSHEETS_CREDENTIALS_JSON, falling back to file/auth flow.",
+                error?.message || error
+            );
+        }
+    }
+
     if (!fs.existsSync(credentialsPath)) {
         console.log("Credentials not found. Starting authentication flow...");
         auth = await authenticateAndSaveCredentials();
@@ -1011,12 +1115,23 @@ async function loadCredentialsAndRunServer() {
             auth = await authenticateAndSaveCredentials();
         }
     }
-    
+
     google.options({ auth });
 
     console.error("Starting server...");
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
+    await startServerWithConfiguredTransport();
+}
+
+async function startServerWithConfiguredTransport() {
+    const transportMode = (process.env.MCP_TRANSPORT || "stdio").toLowerCase();
+    if (transportMode === "sse") {
+        await startSseServer();
+    } else {
+        const server = createServerInstance();
+        const transport = new StdioServerTransport();
+        await server.connect(transport);
+        console.error("MCP server running over stdio.");
+    }
 }
 
 // Handle auth internally

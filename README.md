@@ -35,6 +35,21 @@ cd google-sheets-mcp
 `npm run start`
 
 
+### Hosted / Railway (SSE transport)
+
+If you need a URL-based MCP endpoint (e.g., for the Agent Toolkit’s “Connect to MCP Server” flow), run with the SSE transport and deploy to a host like Railway:
+
+1) Build: `npm run build`
+2) Set env vars (do not commit secrets):
+   - `MCP_TRANSPORT=sse`
+   - `PORT=3000` (or your platform’s port)
+   - `GSHEETS_OAUTH_JSON` — your OAuth client JSON (plain or base64-encoded). Required if the file `dist/gcp-oauth.keys.json` is not present.
+   - `GSHEETS_CREDENTIALS_JSON` — a pre-authorized credentials JSON (plain or base64-encoded). Use this to avoid interactive auth on hosted environments.
+3) Deploy `dist/` to Railway and run `node dist/index.js`.
+4) In your client/UI, point the MCP URL to `https://<your-railway-app>.up.railway.app/sse` (the server will direct POSTs to `/messages` via the SSE endpoint event).
+
+Note: Keep `*.keys.json` and credential files out of git. Use env vars or your host’s secrets manager instead.
+
 ## Usage
 
 Sample config:
