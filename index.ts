@@ -12,6 +12,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import fs from "fs";
 import http from "http";
+import os from "os";
 import { google } from "googleapis";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -488,7 +489,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     
                     // Reload credentials
                     const credentials = JSON.parse(fs.readFileSync(credentialsPath, "utf-8"));
-                    const auth = new google.auth.OAuth2();
+                    const auth = createOAuthClient();
                     auth.setCredentials(credentials);
                     google.options({ auth });
                     
@@ -967,12 +968,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 }
 
-const credentialsPath =
-    process.env.GSHEETS_CREDENTIALS_PATH ||
-    path.join(
-        path.dirname(fileURLToPath(import.meta.url)),
-        ".gsheets-server-credentials.json"
-    );
+const distDir = path.dirname(fileURLToPath(import.meta.url));
+const configDir = process.env.GSHEETS_CONFIG_DIR || path.join(os.homedir(), ".config", "google-sheets-mcp");
+
+// Keep backward compatibility: prefer env -> explicit config dir -> legacy dist files
+const defaultCredentialsPath = path.join(configDir, "credentials.json");
+const legacyCredentialsPath = path.join(distDir, ".gsheets-server-credentials.json");
+const credentialsPath = process.env.GSHEETS_CREDENTIALS_PATH || (fs.existsSync(legacyCredentialsPath) ? legacyCredentialsPath : defaultCredentialsPath);
+
+const defaultOauthKeysPath = path.join(configDir, "gcp-oauth.keys.json");
+const legacyOauthKeysPath = path.join(distDir, "gcp-oauth.keys.json");
+const oauthKeysPath = process.env.GSHEETS_OAUTH_PATH || (fs.existsSync(legacyOauthKeysPath) ? legacyOauthKeysPath : defaultOauthKeysPath);
+
+function ensureDirExists(targetPath: string) {
+    const dir = path.dirname(targetPath);
+    if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+}
 
 function decodeJsonEnv(value: string): string {
     const trimmed = value.trim();
@@ -988,36 +1001,55 @@ function writeEnvJsonToFile(envVar: string, targetPath: string): boolean {
         return false;
     }
     const decoded = decodeJsonEnv(raw);
+    ensureDirExists(targetPath);
     fs.writeFileSync(targetPath, decoded);
     return true;
 }
 
-async function authenticateAndSaveCredentials() {
-    const gcpKeysPath = path.join(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "gcp-oauth.keys.json"
-    );
+function ensureOAuthKeys() {
     // Allow shipping credentials via env to avoid baking secrets into the image.
-    writeEnvJsonToFile("GSHEETS_OAUTH_JSON", gcpKeysPath);
+    writeEnvJsonToFile("GSHEETS_OAUTH_JSON", oauthKeysPath);
 
-    if (!fs.existsSync(gcpKeysPath)) {
-        console.error(
+    if (!fs.existsSync(oauthKeysPath)) {
+        throw new Error(
             "GCP keys not found. Please create your credentials in Google Cloud then copy `gcp-oauth.keys.json` into your ./dist directory."
         );
-        process.exit(1);
     }
+}
+
+function createOAuthClient(): OAuth2Client {
+    ensureOAuthKeys();
+    const raw = JSON.parse(fs.readFileSync(oauthKeysPath, "utf-8"));
+    const client = raw.installed || raw.web;
+    if (!client?.client_id || !client?.client_secret) {
+        throw new Error("Invalid OAuth client file; missing client_id/client_secret.");
+    }
+    const redirectUri =
+        client.redirect_uris?.[0] ||
+        client.redirectUri ||
+        "http://localhost";
+    return new google.auth.OAuth2(
+        client.client_id,
+        client.client_secret,
+        redirectUri
+    );
+}
+
+async function authenticateAndSaveCredentials() {
+    ensureOAuthKeys();
 
     console.log("Launching auth flow...");
 
     const auth = await authenticate({
         keyfilePath:
             process.env.GSHEETS_OAUTH_PATH ||
-            gcpKeysPath,
+            oauthKeysPath,
         scopes: [
             "https://www.googleapis.com/auth/spreadsheets",
         ],
     });
 
+    ensureDirExists(credentialsPath);
     fs.writeFileSync(credentialsPath, JSON.stringify(auth.credentials));
 
     console.log("Credentials saved. You can now run the server.");
@@ -1088,7 +1120,7 @@ async function loadCredentialsAndRunServer() {
         try {
             const decoded = decodeJsonEnv(envCredentials);
             const parsed = JSON.parse(decoded);
-            auth = new google.auth.OAuth2();
+            auth = createOAuthClient();
             auth.setCredentials(parsed);
             google.options({ auth });
             console.error("Loaded Google credentials from GSHEETS_CREDENTIALS_JSON.");
@@ -1108,7 +1140,7 @@ async function loadCredentialsAndRunServer() {
     } else {
         try {
             const credentials = JSON.parse(fs.readFileSync(credentialsPath, "utf-8"));
-            auth = new google.auth.OAuth2();
+            auth = createOAuthClient();
             auth.setCredentials(credentials);
         } catch (error) {
             console.error("Error loading credentials, initiating new authentication flow...");
